@@ -2,7 +2,9 @@
 
 A Matrix bot that shows your Last.fm stats and Discogs collection directly in your rooms. Check your top artists, see what you've been listening to, browse your vinyl collection, and compete with friends on leaderboards.
 
-## Requirents
+## Requirements
+
+Python 3.11 or newer is required for local installs. The Docker image uses Python 3.14.
 
 Here's what you need:
 
@@ -11,7 +13,9 @@ Here's what you need:
    - Make an app and copy your API Key and Secret
 
 > [!CAUTION]
-> Starting December 1, 2026, the account that owns FMatrix's Last.fm API key must have an active Last.fm Pro subscription. This applies to both new and existing keys. Existing keys will stop working until their owners subscribe. See the [Last.fm announcement](https://support.last.fm/t/api-keys-will-require-pro-from-1st-december/121030).
+> Starting December 1, 2026, the account that owns FMatrix's Last.fm API key must have an active Last.fm Pro subscription for the bot's stats, search, now-playing display, and love/unlove features. People using the bot do not need their own Pro subscription.
+>
+> Last.fm's revised policy allows existing keys to keep using `track.scrobble`, `track.updateNowPlaying`, `track.removeNowPlaying`, `auth.getSession`, and `auth.getToken` without Pro. All other API methods and creating a new API key require Pro; once created, a key can continue scrobbling after its owner's subscription ends. FMatrix reads now-playing data through `user.getRecentTracks`, which is not exempt. See the [Last.fm announcement](https://support.last.fm/t/api-keys-will-require-pro-from-1st-december/121030).
 
 **2. Discogs User Token (Optional)**
    - Go to https://www.discogs.com/settings/developers
@@ -57,15 +61,28 @@ Export `MATRIX_*`, `LASTFM_*`, etc. (see Config section below).
 
 With Docker:
 ```bash
-docker-compose up -d
+docker compose up -d
 ```
 (Uses `.env` via `env_file`; see docker-compose section.)
 
+The container runs as UID/GID `10001:10001`. Before starting or upgrading a
+Docker installation with `./data` mounted, make that directory writable by this user:
+
+```bash
+sudo mkdir -p data
+sudo chown -R 10001:10001 data
+```
+
+The database, rotating logs, and health heartbeat all use `DATA_DIR`. Build contexts
+exclude local credentials and data; the image copies only application source.
+
 Or with Python using a config file:
 ```bash
-pip install -r requirements.txt
-fmatrix --config .env
-# or: python main.py --config .env
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install --require-hashes -r requirements.txt
+python main.py --config .env
+# Optional console command: python -m pip install --no-deps -e .
 ```
 
 Or with Python using only environment variables:
@@ -182,10 +199,10 @@ AUTO_JOIN_ROOMS=                             # Comma-separated room IDs/aliases 
 
 ## Notes
 
-- The bot caches stats for a bit to avoid rate limits (Last.fm allows 1 request/sec)
+- The bot caches stats to reduce API traffic and retries temporary Last.fm failures with bounded backoff and Retry-After handling.
 - Artist search tries to show images when available (falls back to album art)
 - Leaderboards only work with people in the same room
-- All Last.fm data is public anyway, so no privacy concerns
+- API secrets, session keys, and pending authorization tokens are private. Keep the config file and data directory restricted to the bot operator.
 - Discogs integration is optional - the bot works fine without it
 - Discogs commands require a user token (free from Discogs settings)
 - Spotify integration is optional - get Spotify links for tracks (requires Spotify API credentials)
@@ -193,3 +210,24 @@ AUTO_JOIN_ROOMS=                             # Comma-separated room IDs/aliases 
 ## Credits
 
 Inspired by [fmbot.xyz](https://fmbot.xyz/) (the Discord one). Built this because Matrix needed one too.
+
+## Development checks and dependency updates
+
+`pyproject.toml` declares direct dependencies. `requirements.txt` locks the full
+runtime dependency tree, with hashes, for Python 3.11+ on supported platforms.
+Nix uses its separately pinned `nixpkgs` input and runs the same regression tests.
+
+```bash
+python -m unittest discover -s tests -v
+python -m pip check
+uvx ruff check --select E9,F63,F7,F82 .
+# Install maintenance tools in a separate virtual environment or use uvx.
+uv pip compile pyproject.toml --universal --generate-hashes --upgrade --output-file requirements.txt
+uvx pip-audit --no-deps --disable-pip -r requirements.txt
+nix flake update nixpkgs
+```
+
+GitHub checks Python 3.11 and 3.14 before publishing. Forgejo builds the Docker
+`test` stage and audits the locked dependencies before publishing. Authorization
+links are sent privately; failed DM delivery cancels the pending token instead
+of exposing its link in the room.

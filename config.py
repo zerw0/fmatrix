@@ -79,7 +79,7 @@ class Config:
 
         # Database Configuration
         data_dir = Path(_get("DATA_DIR", file_config, "./data"))
-        data_dir.mkdir(exist_ok=True)
+        data_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = str(data_dir / "fmatrix.db")
 
         # Validate required configuration

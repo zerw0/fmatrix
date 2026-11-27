@@ -2,9 +2,12 @@
 Spotify API client for searching tracks and getting Spotify links.
 """
 
+import asyncio
 import logging
 from typing import Optional, Dict, List
+import requests
 import spotipy
+from spotipy.cache_handler import MemoryCacheHandler
 from spotipy.oauth2 import SpotifyClientCredentials
 
 logger = logging.getLogger(__name__)
@@ -18,16 +21,36 @@ class SpotifyClient:
         self.client_id = client_id
         self.client_secret = client_secret
         self.client: Optional[spotipy.Spotify] = None
+        self._session: Optional[requests.Session] = None
+        self._lock = asyncio.Lock()
 
     def _get_client(self) -> spotipy.Spotify:
         """Get or create Spotify client."""
         if self.client is None:
+            self._session = requests.Session()
             auth_manager = SpotifyClientCredentials(
                 client_id=self.client_id,
-                client_secret=self.client_secret
+                client_secret=self.client_secret,
+                requests_session=self._session,
+                requests_timeout=10,
+                cache_handler=MemoryCacheHandler(),
             )
-            self.client = spotipy.Spotify(auth_manager=auth_manager)
+            self.client = spotipy.Spotify(
+                auth_manager=auth_manager, requests_session=self._session,
+                requests_timeout=10, retries=2,
+            )
         return self.client
+
+    async def close(self):
+        """Close the synchronous transport outside the event loop."""
+        async with self._lock:
+            if self._session is not None:
+                await asyncio.to_thread(self._session.close)
+                self._session = None
+                self.client = None
+
+    def _search(self, query: str, limit: int):
+        return self._get_client().search(q=query, type='track', limit=limit)
 
     async def search_track(self, query: str, limit: int = 10) -> Optional[List[Dict]]:
         """Search for a track on Spotify.
@@ -40,8 +63,15 @@ class SpotifyClient:
             List of matching tracks, or None if not found
         """
         try:
-            client = self._get_client()
-            results = client.search(q=query, type='track', limit=limit)
+            async with self._lock:
+                task = asyncio.create_task(asyncio.to_thread(self._search, query, limit))
+                try:
+                    results = await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    # A cancelled await does not stop its worker thread. Let the
+                    # bounded request finish before another call closes its session.
+                    await asyncio.gather(task, return_exceptions=True)
+                    raise
 
             if results and results.get('tracks') and results['tracks'].get('items'):
                 tracks = results['tracks']['items']

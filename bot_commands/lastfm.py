@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from html import escape, unescape
 import logging
+from urllib.parse import quote, urlsplit
 import re
 import time
 from io import BytesIO
@@ -8,8 +10,10 @@ from typing import Callable, Dict, Optional
 
 import aiohttp
 from nio import AsyncClient, MatrixRoom
-from nio.responses import UploadError, UploadResponse
+from nio.responses import RoomCreateResponse, RoomSendResponse, UploadError, UploadResponse
 from PIL import Image
+
+from lastfm_client import LastfmError
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +86,9 @@ Done! ✅
 `{self.config.command_prefix}fm track The Beatles - Hey Jude` - Get Hey Jude info
 `{self.config.command_prefix}fm loved` - Show your loved tracks
 `{self.config.command_prefix}fm love Black Sabbath - Iron Man` - Love Iron Man
+
+**Last.fm API access:**
+From December 1, 2026, the bot operator needs Pro on the account that owns the API key for stats, search, now-playing reads, and love/unlove. Bot users do not need Pro. Scrobbling and token/session authentication remain exempt.
 
 **GitHub:** [Source Code](https://github.com/zerw0/fmatrix){discogs_info}{spotify_info}{lyrics_info}
         """
@@ -164,60 +171,10 @@ Done! ✅
 
 *(Token expires in 10 minutes)*"""
 
-            # Send via DM
-            sent_dm = False
-            try:
-                # Ensure sender has full user ID format
-                user_id = (
-                    sender
-                    if sender.startswith("@")
-                    else f"@{sender}:{client.homeserver.split('https://')[-1]}"
-                )
-                logger.info(
-                    f"Attempting to send DM to {sender} with full ID: {user_id}"
-                )
+            await self._send_auth_message(room, sender, message, client)
 
-                # Create DM room
-                from nio.responses import RoomCreateResponse
-
-                dm_response = await client.room_create(is_direct=True, invite=[user_id])
-
-                logger.info(
-                    f"DM room creation response type: {type(dm_response).__name__}"
-                )
-
-                if isinstance(dm_response, RoomCreateResponse):
-                    dm_room_id = dm_response.room_id
-                    logger.info(f"Created DM room: {dm_room_id}")
-
-                    # Send the message to the DM
-                    send_response = await client.room_send(
-                        dm_room_id,
-                        "m.room.message",
-                        {"msgtype": "m.text", "body": message},
-                    )
-                    logger.info(
-                        f"DM message send response type: {type(send_response).__name__}"
-                    )
-                    sent_dm = True
-                    await self.send_message(
-                        room, "✅ Authorization link sent via DM!", client
-                    )
-                else:
-                    logger.warning(
-                        f"Unexpected response type from room_create: {type(dm_response).__name__} - {dm_response}"
-                    )
-                    await self.send_message(
-                        room, f"⚠️ Could not send DM. Showing auth link here:", client
-                    )
-                    await self.send_message(room, message, client)
-            except Exception as dm_error:
-                logger.error(f"Failed to send DM: {dm_error}", exc_info=True)
-                await self.send_message(
-                    room, f"⚠️ Could not send DM. Showing auth link here:", client
-                )
-                await self.send_message(room, message, client)
-
+        except LastfmError:
+            raise
         except Exception as e:
             logger.error(f"Error in auth flow: {e}", exc_info=True)
             await self.send_message(room, f"❌ Error: {str(e)}", client)
@@ -246,6 +203,27 @@ Done! ✅
             )
         else:
             await self.send_message(room, "❌ Failed to save session key", client)
+
+    async def _send_auth_message(self, room, sender, message, client):
+        """Keep authorization tokens out of shared rooms, even if DM delivery fails."""
+        try:
+            dm = await client.room_create(is_direct=True, invite=[sender])
+            if isinstance(dm, RoomCreateResponse):
+                sent = await client.room_send(
+                    dm.room_id, "m.room.message", {"msgtype": "m.text", "body": message}
+                )
+                if isinstance(sent, RoomSendResponse):
+                    await self.send_message(room, "✅ Authorization link sent via DM!", client)
+                    return
+        except Exception as error:
+            logger.warning("Authorization DM delivery failed (%s)", type(error).__name__)
+        await self.db.delete_auth_token(sender)
+        await self.send_message(
+            room,
+            "❌ Could not deliver the authorization link privately. Please allow invites "
+            "from this bot and retry linking your account.",
+            client,
+        )
 
     async def start_auth_flow(self, room: MatrixRoom, sender: str, client: AsyncClient):
         """Start Last.fm authorization flow."""
@@ -284,11 +262,15 @@ Done! ✅
 
 The token expires in 10 minutes.
                 """
-                await self.send_message(room, message, client)
+                await self._send_auth_message(room, sender, message, client)
+            except LastfmError:
+                raise
             except Exception as e:
                 logger.error(f"Error sending message: {e}")
                 await self.send_message(room, "❌ Failed to send message", client)
 
+        except LastfmError:
+            raise
         except Exception as e:
             logger.error(f"Error in auth flow: {e}", exc_info=True)
             await self.send_message(room, f"❌ Error: {str(e)}", client)
@@ -347,6 +329,8 @@ The token expires in 10 minutes.
                 client,
             )
 
+        except LastfmError:
+            raise
         except Exception as e:
             logger.error(f"Error completing auth: {e}", exc_info=True)
             await self.send_message(room, f"❌ Error: {str(e)}", client)
@@ -1274,6 +1258,8 @@ The token expires in 10 minutes.
 
                 if playcount > 0:
                     room_listeners.append({"user": lastfm_user, "plays": playcount})
+            except LastfmError:
+                raise
             except Exception as e:
                 logger.error(f"Error fetching artist playcount for {lastfm_user}: {e}")
                 pass
@@ -1294,9 +1280,9 @@ The token expires in 10 minutes.
 
         # Build minimal HTML embed
         html_parts = []
-        artist_url = f"https://www.last.fm/music/{artist_name_clean.replace(' ', '+')}"
-        html_parts.append(f"<b><a href='{artist_url}'>{artist_name_clean}</a></b>")
-        html_parts.append(f"<br/>{genre}")
+        artist_url = f"https://www.last.fm/music/{quote(artist_name_clean, safe='')}"
+        html_parts.append(f"<b><a href='{escape(artist_url, quote=True)}'>{escape(artist_name_clean)}</a></b>")
+        html_parts.append(f"<br/>{escape(genre)}")
 
         # Add leaderboard
         if room_listeners:
@@ -1304,22 +1290,22 @@ The token expires in 10 minutes.
             medals = ["👑", "🥈", "🥉"]
             for i, listener in enumerate(room_listeners[:5], 1):  # Show top 5 only
                 medal = medals[i - 1] if i <= 3 else f"{i}."
-                user_url = f"https://www.last.fm/user/{listener['user']}"
+                user_url = f"https://www.last.fm/user/{quote(listener['user'], safe='')}"
                 html_parts.append(
-                    f"<br/>{medal} <a href='{user_url}'>{listener['user']}</a> · {listener['plays']:,}"
+                    f"<br/>{medal} <a href='{escape(user_url, quote=True)}'>{escape(listener['user'])}</a> · {listener['plays']:,}"
                 )
 
         html = "\n".join(html_parts)
 
         # Build plain text version
-        artist_url = f"https://www.last.fm/music/{artist_name_clean.replace(' ', '+')}"
+        artist_url = f"https://www.last.fm/music/{quote(artist_name_clean, safe='')}"
         body_lines = [f"{artist_name_clean} - {artist_url}", genre, ""]
 
         if room_listeners:
             medals_text = ["👑", "🥈", "🥉"]
             for i, listener in enumerate(room_listeners[:5], 1):  # Show top 5 only
                 medal = medals_text[i - 1] if i <= 3 else f"{i}."
-                user_url = f"https://www.last.fm/user/{listener['user']}"
+                user_url = f"https://www.last.fm/user/{quote(listener['user'], safe='')}"
                 body_lines.append(
                     f"{medal} {listener['user']} ({user_url}) · {listener['plays']:,}"
                 )
@@ -1435,6 +1421,8 @@ The token expires in 10 minutes.
                             "plays": playcount,
                         }
                     )
+            except LastfmError:
+                raise
             except Exception as e:
                 logger.error(f"Error fetching track playcount for {lastfm_user}: {e}")
                 pass
@@ -1453,18 +1441,18 @@ The token expires in 10 minutes.
         # Build HTML message
         html_parts = []
         first_listener = room_listeners[0]
-        track_url = f"https://www.last.fm/music/{first_listener['artist'].replace(' ', '+')}/_/{first_listener['track'].replace(' ', '+')}"
+        track_url = f"https://www.last.fm/music/{quote(first_listener['artist'], safe='')}/_/{quote(first_listener['track'], safe='')}"
         html_parts.append(
-            f"<b><a href='{track_url}'>{first_listener['track']}</a></b> by {first_listener['artist']}"
+            f"<b><a href='{escape(track_url, quote=True)}'>{escape(first_listener['track'])}</a></b> by {escape(first_listener['artist'])}"
         )
         html_parts.append("<br/>")
 
         medals = ["👑", "🥈", "🥉"]
         for i, listener in enumerate(room_listeners[:5], 1):
             medal = medals[i - 1] if i <= 3 else f"{i}."
-            user_url = f"https://www.last.fm/user/{listener['user']}"
+            user_url = f"https://www.last.fm/user/{quote(listener['user'], safe='')}"
             html_parts.append(
-                f"<br/>{medal} <a href='{user_url}'>{listener['user']}</a> · {listener['plays']:,}"
+                f"<br/>{medal} <a href='{escape(user_url, quote=True)}'>{escape(listener['user'])}</a> · {listener['plays']:,}"
             )
 
         html = "\n".join(html_parts)
@@ -1476,7 +1464,7 @@ The token expires in 10 minutes.
         ]
         for i, listener in enumerate(room_listeners[:5], 1):
             medal = medals[i - 1] if i <= 3 else f"{i}."
-            user_url = f"https://www.last.fm/user/{listener['user']}"
+            user_url = f"https://www.last.fm/user/{quote(listener['user'], safe='')}"
             body_lines.append(
                 f"{medal} {listener['user']} ({user_url}) · {listener['plays']:,}"
             )
@@ -1602,6 +1590,8 @@ The token expires in 10 minutes.
                             "plays": playcount,
                         }
                     )
+            except LastfmError:
+                raise
             except Exception as e:
                 logger.error(f"Error fetching album playcount for {lastfm_user}: {e}")
                 pass
@@ -1620,18 +1610,18 @@ The token expires in 10 minutes.
         # Build HTML message
         html_parts = []
         first_listener = room_listeners[0]
-        album_url = f"https://www.last.fm/music/{first_listener['artist'].replace(' ', '+')}/_/{first_listener['album'].replace(' ', '+')}"
+        album_url = f"https://www.last.fm/music/{quote(first_listener['artist'], safe='')}/_/{quote(first_listener['album'], safe='')}"
         html_parts.append(
-            f"<b><a href='{album_url}'>{first_listener['album']}</a></b> by {first_listener['artist']}"
+            f"<b><a href='{escape(album_url, quote=True)}'>{escape(first_listener['album'])}</a></b> by {escape(first_listener['artist'])}"
         )
         html_parts.append("<br/>")
 
         medals = ["👑", "🥈", "🥉"]
         for i, listener in enumerate(room_listeners[:5], 1):
             medal = medals[i - 1] if i <= 3 else f"{i}."
-            user_url = f"https://www.last.fm/user/{listener['user']}"
+            user_url = f"https://www.last.fm/user/{quote(listener['user'], safe='')}"
             html_parts.append(
-                f"<br/>{medal} <a href='{user_url}'>{listener['user']}</a> · {listener['plays']:,}"
+                f"<br/>{medal} <a href='{escape(user_url, quote=True)}'>{escape(listener['user'])}</a> · {listener['plays']:,}"
             )
 
         html = "\n".join(html_parts)
@@ -1643,7 +1633,7 @@ The token expires in 10 minutes.
         ]
         for i, listener in enumerate(room_listeners[:5], 1):
             medal = medals[i - 1] if i <= 3 else f"{i}."
-            user_url = f"https://www.last.fm/user/{listener['user']}"
+            user_url = f"https://www.last.fm/user/{quote(listener['user'], safe='')}"
             body_lines.append(
                 f"{medal} {listener['user']} ({user_url}) · {listener['plays']:,}"
             )
@@ -1700,7 +1690,7 @@ The token expires in 10 minutes.
                     room, "❌ Chart size must be between 2x2 and 10x10", client
                 )
                 return
-        except:
+        except (ValueError, TypeError):
             await self.send_message(
                 room,
                 f"❌ Invalid size format '{size}'. Use format like 3x3, 4x4, 5x5",
@@ -1881,6 +1871,8 @@ The token expires in 10 minutes.
                     room, f"❌ Failed to upload chart image", client
                 )
                 logger.error(f"Upload failed: {upload_response}")
+        except LastfmError:
+            raise
         except Exception as e:
             await self.send_message(
                 room, f"❌ Error generating chart: {str(e)}", client
@@ -2085,17 +2077,20 @@ The token expires in 10 minutes.
     @staticmethod
     def _markdown_to_html(text: str) -> str:
         """Convert basic markdown to HTML."""
-        # Links - must be before bold/italic to avoid conflicts
-        text = re.sub(r"\[(.+?)\]\((.+?)\)", r'<a href="\2">\1</a>', text)
-        # Bold
+        text = escape(text)
+
+        def link(match):
+            label, url = match.groups()
+            try:
+                scheme = urlsplit(unescape(url)).scheme.lower()
+            except ValueError:
+                return label
+            if scheme not in {"https", "http"}:
+                return label
+            return f'<a href="{url}">{label}</a>'
+
+        text = re.sub(r"\[(.+?)\]\((.+?)\)", link, text)
         text = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", text)
-        # Italic
         text = re.sub(r"\*(.+?)\*", r"<em>\1</em>", text)
-        # Code - escape HTML entities inside code blocks so <username> etc. render
-        def _code_replace(m):
-            inner = m.group(1).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-            return f"<code>{inner}</code>"
-        text = re.sub(r"`(.+?)`", _code_replace, text)
-        # Newlines
-        text = text.replace("\n", "<br/>")
-        return text
+        text = re.sub(r"`(.+?)`", r"<code>\1</code>", text)
+        return text.replace("\n", "<br/>")

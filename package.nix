@@ -13,12 +13,21 @@ pkgs.python3Packages.buildPythonApplication rec {
 
   dependencies = with pkgs.python3Packages; [
     aiohttp
-    pylast
-    python-dateutil
+    certifi
     aiosqlite
     pillow
     matrix-nio
     spotipy
+    requests
   ];
+  nativeCheckInputs = [ pkgs.python3Packages.pythonImportsCheckHook ];
+  pythonImportsCheck = [ "bot" "bot_commands" "lastfm_client" ];
+  doCheck = true;
+  checkPhase = ''
+    runHook preCheck
+    python -m unittest discover -s tests -v
+    runHook postCheck
+  '';
+
   meta.mainProgram = "fmatrix";
 }

@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```bash
 # Install deps
-pip install -r requirements.txt
+python -m pip install --require-hashes -r requirements.txt
 
 # Run with a config file (recommended for local dev)
 python main.py --config .env
@@ -14,12 +14,16 @@ python main.py --config .env
 fmatrix --config .env
 
 # Docker (production)
-docker-compose up -d
+docker compose up -d
 ```
 
 Copy `.env.example` to `.env` and fill in credentials. Required: `MATRIX_PASSWORD`, `LASTFM_API_KEY`, `LASTFM_API_SECRET`. All others are optional.
 
-There is no test suite and no linter configured.
+Run `python -m unittest discover -s tests -v` and `python -m pip check` after changes.
+Run `uvx ruff check --select E9,F63,F7,F82 .` for focused correctness checks.
+Direct dependencies live in `pyproject.toml`; regenerate
+the hashed `requirements.txt` using the command in README.md. Nix dependencies
+are pinned separately in `flake.lock` and declared in `package.nix`.
 
 ## Architecture
 
@@ -48,7 +52,7 @@ Command aliases are defined in `CommandHandlerBase.COMMAND_ALIASES` (e.g. `"fm"`
 **External clients:**
 - `LastfmClient` — hand-rolled aiohttp client against `ws.audioscrobbler.com/2.0`; has its own session (lazy-created in `get_session()`) and retry logic in `_request()`
 - `DiscogsClient` — same pattern, aiohttp, Discogs REST API
-- `SpotifyClient` — uses the `spotipy` library (sync), no aiohttp session
+- `SpotifyClient` — runs the synchronous `spotipy` library in a worker thread, serializes access, and closes its owned requests session
 - `LyricsClient` — aiohttp, scrapes lyrics APIs
 
 All clients expose `async def close()` and are shut down from `FMatrixBot.close()`.

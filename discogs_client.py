@@ -20,13 +20,13 @@ class DiscogsClient:
 
     async def get_session(self) -> aiohttp.ClientSession:
         """Get or create aiohttp session."""
-        if self.session is None:
+        if self.session is None or self.session.closed:
             self.session = aiohttp.ClientSession()
         return self.session
 
     async def close(self):
         """Close the session."""
-        if self.session:
+        if self.session and not self.session.closed:
             await self.session.close()
 
     async def _request(self, endpoint: str, params: Dict = None) -> Optional[Dict]:
@@ -54,7 +54,7 @@ class DiscogsClient:
                     logger.error(f"Discogs API error: {resp.status} - {await resp.text()}")
                     return None
         except Exception as e:
-            logger.error(f"Error calling Discogs API: {e}")
+            logger.error("Discogs transport failure (%s)", type(e).__name__)
             return None
 
     async def get_user_identity(self) -> Optional[Dict]:

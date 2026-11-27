@@ -112,6 +112,7 @@ class Database:
         """Close the database connection."""
         if self.db:
             await self.db.close()
+            self.db = None
 
     async def link_user(self, matrix_user_id: str, lastfm_username: str) -> bool:
         """Link a Matrix user to a Last.fm account."""
@@ -325,6 +326,7 @@ class Database:
             """
             SELECT auth_token FROM auth_tokens
             WHERE matrix_user_id = ?
+              AND created_at > datetime('now', '-10 minutes')
             """,
             (matrix_user_id,)
         )

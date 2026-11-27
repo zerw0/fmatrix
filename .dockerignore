@@ -1,0 +1,16 @@
+.git
+.env
+.env.*
+.venv
+venv
+.direnv
+data
+*.db
+*.db-*
+*.log
+.cache
+**/__pycache__
+*.egg-info
+build
+dist
+result

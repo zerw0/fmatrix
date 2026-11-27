@@ -7,37 +7,24 @@ import argparse
 import asyncio
 import logging
 import logging.handlers
+import signal
 import sys
 import time
 from pathlib import Path
 
 from bot import FMatrixBot
 
-# Set up logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.handlers.RotatingFileHandler(
-            'fmatrix.log', maxBytes=10 * 1024 * 1024, backupCount=3
-        ),
-        logging.StreamHandler(sys.stdout)
-    ]
-)
-
 logger = logging.getLogger(__name__)
 
 
-async def health_check_loop():
+async def health_check_loop(health_dir: Path):
     """Periodically write health status to file for Docker healthcheck."""
-    # Use /data in Docker, ./data locally
-    health_dir = Path('/data') if Path('/data').exists() else Path('./data')
-    health_dir.mkdir(exist_ok=True)
+    health_dir.mkdir(parents=True, exist_ok=True)
     health_file = health_dir / 'health'
 
     while True:
         try:
-            health_file.write_text(f"{time.time():.0f}")
+            health_file.write_text(str(time.time()), encoding="utf-8")
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -60,40 +47,60 @@ def _parse_args():
 
 async def main(config_path=None):
     """Main entry point for the bot."""
-    logger.info("Starting FMatrix bot...")
-
-    # Create bot instance
     bot = FMatrixBot(config_path=config_path)
-
-    # Start health check loop in background
-    health_task = asyncio.create_task(health_check_loop())
-
+    data_dir = Path(bot.config.db_path).parent
+    logging.basicConfig(
+        level=bot.config.log_level,
+        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+        handlers=[
+            logging.handlers.RotatingFileHandler(
+                data_dir / "fmatrix.log", maxBytes=10 * 1024 * 1024, backupCount=3
+            ),
+            logging.StreamHandler(sys.stdout),
+        ],
+        force=True,
+    )
+    # HTTP debug logging may include authentication URLs and access tokens.
+    for name in ("aiohttp", "nio", "spotipy", "urllib3"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+    logger.info("Starting FMatrix bot...")
+    health_task = asyncio.create_task(health_check_loop(data_dir))
+    run_started = False
     try:
-        # Initialize database
         await bot.init_db()
+        run_started = True
+        if await bot.run() is False:
+            raise SystemExit(1)
+    except Exception:
+        logger.exception("Fatal bot error")
+        raise SystemExit(1)
+    finally:
+        health_task.cancel()
+        await asyncio.gather(health_task, return_exceptions=True)
+        if not run_started:
+            await bot.close()
 
-        # Start the bot
-        run_result = await bot.run()
-        if run_result is False:
-            health_task.cancel()
-            try:
-                await asyncio.wait_for(health_task, timeout=5)
-            except asyncio.CancelledError:
-                pass
-            except Exception as e:
-                logger.warning("Health check task shutdown failed: %s", e)
-            sys.exit(1)
-    except KeyboardInterrupt:
-        logger.info("Bot interrupted by user")
-    except Exception as e:
-        logger.error(f"Fatal error: {e}", exc_info=True)
-        sys.exit(1)
+
+async def _run_with_signals(config_path):
+    """Allow Docker and systemd SIGTERM to run async cleanup."""
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    handles_sigterm = sys.platform != "win32"
+    if handles_sigterm:
+        loop.add_signal_handler(signal.SIGTERM, task.cancel)
+    try:
+        await main(config_path=config_path)
+    except asyncio.CancelledError:
+        logger.info("Bot shutdown requested")
+    finally:
+        if handles_sigterm:
+            loop.remove_signal_handler(signal.SIGTERM)
 
 
 def run():
     """Entry point for the fmatrix console script."""
     args = _parse_args()
-    asyncio.run(main(config_path=args.config))
+    asyncio.run(_run_with_signals(config_path=args.config))
 
 
 if __name__ == "__main__":

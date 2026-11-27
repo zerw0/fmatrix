@@ -5,12 +5,22 @@ Last.fm API client
 import asyncio
 import logging
 import random
+import time
+from email.utils import parsedate_to_datetime
 import aiohttp
 from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://ws.audioscrobbler.com/2.0"
+
+
+class LastfmError(Exception):
+    """A safe, actionable Last.fm failure for display to bot users."""
+
+
+class LastfmAccessError(LastfmError):
+    """An API access failure that should be shown to the bot's user."""
 
 
 class LastfmClient:
@@ -23,19 +33,54 @@ class LastfmClient:
 
     async def get_session(self) -> aiohttp.ClientSession:
         """Get or create aiohttp session."""
-        if self.session is None:
-            self.session = aiohttp.ClientSession()
+        if self.session is None or self.session.closed:
+            self.session = aiohttp.ClientSession(
+                headers={"User-Agent": "FMatrix/0.1.0"},
+                timeout=aiohttp.ClientTimeout(total=10),
+            )
         return self.session
 
     async def close(self):
         """Close the session."""
-        if self.session:
+        if self.session and not self.session.closed:
             await self.session.close()
+
+    @staticmethod
+    async def _check_access(resp) -> Optional[Dict]:
+        """Check JSON errors even when Last.fm returns a non-200 status."""
+        try:
+            data = await resp.json()
+        except (ValueError, aiohttp.ContentTypeError):
+            data = None
+
+        error = data.get('lfm', data) if isinstance(data, dict) else {}
+        error = error if isinstance(error, dict) else {}
+        code = str(error.get('error', ''))
+        message = str(error.get('message', '')).lower()
+        if code == '12' or (error.get('error') and ('pro' in message.split() or 'subscription' in message)):
+            raise LastfmAccessError(
+                "Last.fm requires an active Pro subscription on the account that owns "
+                "this bot's API key for this feature. Please contact the bot operator; "
+                "you do not need your own Pro subscription. Scrobbling and token/session "
+                "authentication remain exempt."
+            )
+        if code == '10':
+            raise LastfmAccessError(
+                "Last.fm rejected the bot's API key as invalid. "
+                "Please ask the bot operator to check LASTFM_API_KEY."
+            )
+        if code == '26' or resp.status in {401, 403}:
+            raise LastfmAccessError(
+                "Last.fm denied access to this bot's API key. Please ask the bot operator "
+                "to check the key's status and its owner's Pro subscription. Stats, search, "
+                "now-playing reads, and love/unlove require Pro on the key owner's account; "
+                "bot users do not need their own subscription."
+            )
+        return data
 
     async def _request(self, params: Dict) -> Optional[Dict]:
         """Make a request to Last.fm API."""
-        params['api_key'] = self.api_key
-        params['format'] = 'json'
+        params = {**params, 'api_key': self.api_key, 'format': 'json'}
 
         session = await self.get_session()
         timeout = aiohttp.ClientTimeout(total=10)
@@ -44,12 +89,25 @@ class LastfmClient:
         for attempt in range(max_attempts):
             try:
                 async with session.get(BASE_URL, params=params, timeout=timeout) as resp:
-                    if resp.status == 200:
-                        return await resp.json()
+                    data = await self._check_access(resp)
+                    code = str(data.get('error', '')) if isinstance(data, dict) else ''
+                    retryable = resp.status in {429, 500, 502, 503, 504} or code in {'8', '11', '16', '29'}
+                    if resp.status == 200 and not retryable:
+                        return data
 
-                    if resp.status in {429, 500, 502, 503, 504}:
+                    if retryable:
                         if attempt < max_attempts - 1:
                             backoff = (0.5 * (2 ** attempt)) + random.uniform(0, 0.2)
+                            retry_after = resp.headers.get('Retry-After')
+                            if retry_after:
+                                try:
+                                    delay = float(retry_after)
+                                except ValueError:
+                                    try:
+                                        delay = parsedate_to_datetime(retry_after).timestamp() - time.time()
+                                    except (ValueError, TypeError, OverflowError):
+                                        delay = backoff
+                                backoff = min(60, max(backoff, delay))
                             logger.warning(
                                 "Last.fm API retryable error %s, retrying in %.2fs",
                                 resp.status,
@@ -57,17 +115,20 @@ class LastfmClient:
                             )
                             await asyncio.sleep(backoff)
                             continue
+                        raise LastfmError("Last.fm is temporarily unavailable or rate limiting this bot. Please try again later.")
 
                     logger.error(f"Last.fm API error: {resp.status}")
                     return None
-            except Exception as e:
+            except LastfmError:
+                raise
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
                 if attempt < max_attempts - 1:
                     backoff = (0.5 * (2 ** attempt)) + random.uniform(0, 0.2)
-                    logger.warning("Last.fm API exception, retrying in %.2fs: %s", backoff, e)
+                    logger.warning("Last.fm transport failure, retrying in %.2fs (%s)", backoff, type(e).__name__)
                     await asyncio.sleep(backoff)
                     continue
-                logger.error(f"Error calling Last.fm API: {e}")
-                return None
+                logger.error("Last.fm transport failure (%s)", type(e).__name__)
+                raise LastfmError("Could not reach Last.fm. Please try again later.") from None
 
         return None
 
@@ -333,10 +394,9 @@ class LastfmClient:
         session = await self.get_session()
         try:
             async with session.post(BASE_URL, data=params, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                data = await self._check_access(resp)
                 logger.info(f"Last.fm love track response status: {resp.status}")
                 if resp.status == 200:
-                    data = await resp.json()
-                    logger.info(f"Last.fm raw response: {data}")
 
                     # Check if response is wrapped in 'lfm' key
                     if isinstance(data, dict):
@@ -355,17 +415,17 @@ class LastfmClient:
                             logger.info(f"Empty response from love_track - treating as success")
                             return True
                         else:
-                            logger.warning(f"Unexpected response from love_track: {data}")
+                            logger.warning("Unexpected response from track.love")
                             # Check if error key exists
                             if 'error' in data or 'error' in lfm_data:
                                 logger.error(f"Last.fm error: {data.get('error') or lfm_data.get('error')}")
                             return False
                 else:
                     logger.error(f"Last.fm love track error: {resp.status}")
-                    error_text = await resp.text()
-                    logger.error(f"Error response: {error_text}")
-        except Exception as e:
-            logger.error(f"Error loving track: {e}", exc_info=True)
+        except LastfmAccessError:
+            raise
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+            logger.error("track.love transport failure (%s)", type(e).__name__)
 
         return False
 
@@ -394,23 +454,22 @@ class LastfmClient:
         session = await self.get_session()
         try:
             async with session.post(BASE_URL, data=params, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                data = await self._check_access(resp)
                 logger.info(f"Last.fm unlove track response status: {resp.status}")
                 if resp.status == 200:
-                    data = await resp.json()
-                    logger.info(f"Last.fm unlove track response: {data}")
                     # Check if response contains status: ok
                     if isinstance(data, dict) and data.get('status') == 'ok':
                         logger.info(f"Successfully unloved {track_name} by {artist_name}")
                         return True
                     else:
-                        logger.warning(f"Unexpected response from unlove_track: {data}")
+                        logger.warning("Unexpected response from track.unlove")
                         return False
                 else:
                     logger.error(f"Last.fm unlove track error: {resp.status}")
-                    error_text = await resp.text()
-                    logger.error(f"Error response: {error_text}")
-        except Exception as e:
-            logger.error(f"Error unloving track: {e}", exc_info=True)
+        except LastfmAccessError:
+            raise
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+            logger.error("track.unlove transport failure (%s)", type(e).__name__)
 
         return False
 
@@ -441,7 +500,7 @@ class LastfmClient:
         if data and 'token' in data:
             return data['token']
 
-        logger.error(f"Failed to get auth token: {data}")
+        logger.error("Failed to get auth token")
         return None
 
     async def get_session_from_token(self, token: str) -> Optional[str]:
@@ -467,7 +526,7 @@ class LastfmClient:
             if 'key' in session:
                 return session['key']
 
-        logger.error(f"Failed to get session from token: {data}")
+        logger.error("Failed to exchange auth token for a session")
         return None
 
     def get_auth_url(self, token: str) -> str:

@@ -50,6 +50,7 @@ class FMatrixBot:
             )
         self.lyrics = LyricsClient()
         self.command_handler: Optional[CommandHandler] = None
+        self._cleanup_task: Optional[asyncio.Task] = None
 
     async def init_db(self):
         """Initialize the database."""
@@ -68,6 +69,7 @@ class FMatrixBot:
             self.config.matrix_homeserver,
             self.config.matrix_user_id,
             config=client_config,
+            device_id=self.config.matrix_device_id,
             ssl=ssl_context,
         )
 
@@ -185,45 +187,38 @@ class FMatrixBot:
 
     async def close(self):
         """Close all HTTP sessions and the database."""
-        await self.lastfm.close()
-        if self.discogs:
-            await self.discogs.close()
-        await self.lyrics.close()
-        if self.db:
-            await self.db.close()
-        if self.client:
-            await self.client.close()
+        if self._cleanup_task is not None:
+            self._cleanup_task.cancel()
+            await asyncio.gather(self._cleanup_task, return_exceptions=True)
+            self._cleanup_task = None
+        resources = [self.lastfm, self.discogs, self.spotify, self.lyrics, self.db, self.client]
+        results = await asyncio.gather(
+            *(resource.close() for resource in resources if resource is not None),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, Exception):
+                logger.error("Resource shutdown failed (%s)", type(result).__name__)
 
     async def run(self):
-        """Run the bot."""
-        await self.setup_client()
-        await self.check_homeserver()
-        self.command_handler = CommandHandler(
-            self.db, self.lastfm, self.discogs, self.spotify, self.lyrics, self.config
-        )
-
-        logged_in = await self.login()
-        if not logged_in:
-            logger.error("Matrix login failed; exiting.")
-            await self.close()
-            return False
-
-        # Join configured rooms
-        await self.join_configured_rooms()
-
-        # Accept any pending invites from before bot started
-        await self.accept_pending_invites()
-
-        # Start cache cleanup background task
-        asyncio.create_task(self.cache_cleanup_loop())
-
-        logger.info("Starting sync loop...")
-        # Use custom sync loop to handle invites
+        """Run the bot and release resources on every exit path."""
         try:
+            await self.setup_client()
+            await self.check_homeserver()
+            self.command_handler = CommandHandler(
+                self.db, self.lastfm, self.discogs, self.spotify, self.lyrics, self.config
+            )
+            if not await self.login():
+                logger.error("Matrix login failed; exiting.")
+                return False
+            await self.join_configured_rooms()
+            await self.accept_pending_invites()
+            self._cleanup_task = asyncio.create_task(self.cache_cleanup_loop())
+            logger.info("Starting sync loop...")
             await self.sync_with_invite_handling()
+            return True
         finally:
             await self.close()
-        return True
 
     async def cache_cleanup_loop(self):
         """Periodically clean up old cache entries."""
@@ -250,6 +245,8 @@ class FMatrixBot:
         # First sync: establish sync token without processing events
         logger.info("Initial sync - establishing connection...")
         initial_sync = await self.client.sync(timeout=30000)
+        if not isinstance(initial_sync, SyncResponse):
+            raise RuntimeError("Initial Matrix sync failed")
 
         # NOW set up event handlers after we have the sync token
         self.client.add_event_callback(self.message_callback, RoomMessage)
@@ -269,5 +266,6 @@ class FMatrixBot:
             sync_response = await self.client.sync(timeout=10000)
 
             if not isinstance(sync_response, SyncResponse):
-                logger.warning(f"Sync failed: {sync_response}")
+                logger.warning("Matrix sync failed (%s)", type(sync_response).__name__)
+                await asyncio.sleep(5)
                 continue

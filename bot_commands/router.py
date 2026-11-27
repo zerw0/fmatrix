@@ -4,6 +4,8 @@ import logging
 
 from nio import AsyncClient, MatrixRoom
 
+from lastfm_client import LastfmError
+
 logger = logging.getLogger(__name__)
 
 
@@ -14,15 +16,13 @@ class CommandRouterMixin:
         """Parse and handle command."""
         try:
             # Parse command
-            logger.info(f"Raw message: '{message}'")
             parts = message[len(self.config.command_prefix) :].split()
-            logger.info(f"Parts after split: {parts}")
             if not parts:
                 return
 
             command = self.normalize_command(parts[0].lower())
             args = parts[1:]
-            logger.info(f"Normalized command: '{command}', args: {args}")
+            logger.debug("Handling command: %s", command)
 
             # Route to appropriate handler
             if command == "help":
@@ -133,9 +133,11 @@ class CommandRouterMixin:
                     client,
                 )
 
+        except LastfmError as e:
+            await self.send_message(room, f"❌ {e}", client)
         except Exception as e:
             logger.error(f"Error handling command: {e}", exc_info=True)
-            await self.send_message(room, f"Error processing command: {str(e)}", client)
+            await self.send_message(room, "❌ Could not process the command. Please try again later.", client)
 
     async def handle_reaction(
         self, room: MatrixRoom, event, sender: str, client: AsyncClient
@@ -252,5 +254,7 @@ class CommandRouterMixin:
                 )
                 logger.info(f"Added fresh reactions to {new_event_id}")
 
+        except LastfmError as e:
+            await self.send_message(room, f"❌ {e}", client)
         except Exception as e:
             logger.error(f"Error handling reaction: {e}", exc_info=True)
